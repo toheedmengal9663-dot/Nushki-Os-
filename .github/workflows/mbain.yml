@@ -1,1 +1,263 @@
+name: Build Toheed Mengal's Nushki Micro OS
 
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/nushki-micro-os.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build small branded live ISO
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install ISO builder tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xorriso isolinux syslinux-common cpio gzip squashfs-tools \
+            qemu-system-x86
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+
+      - name: Prepare Toheed Mengal branded system setup
+        run: |
+          mkdir -p work/rootfs out
+          cat > work/setup-root.sh <<'ROOT'
+          #!/bin/sh
+          set -eu
+
+          adduser -D -s /bin/ash toheed || true
+          addgroup toheed wheel || true
+          mkdir -p /etc/sudoers.d /etc/skel/.config/openbox \
+            /usr/share/nushki /usr/share/applications /usr/local/sbin
+          echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/wheel
+          chmod 440 /etc/sudoers.d/wheel
+
+          echo "toheed" > /etc/hostname
+          echo "Nushki Micro OS — by Toheed Mengal" > /etc/issue
+          echo "Nushki Micro OS / Toheed Mengal" > /etc/motd
+
+          cat > /usr/share/nushki/ABOUT.txt <<'ABOUT'
+          NUSHKI MICRO OS
+          Creator: Toheed Mengal
+          Build: Micro Edition
+          Base: Alpine Linux
+          Desktop: Openbox + Tint2
+          Goal: lightweight, quick-start desktop for older PCs
+
+          This is a community-made Linux OS project, not Microsoft Windows.
+          Wine support for Windows EXE programs varies by app.
+          Windows PowerShell is not bundled; .PS1 scripts need a compatible shell/runtime.
+          Mednafen can run supported retro systems; use game files you legally own.
+          PS2 emulator support is optional and hardware-dependent.
+          ABOUT
+
+          cat > /etc/skel/.config/openbox/autostart <<'OPENBOX'
+          tint2 &
+          nm-applet &
+          OPENBOX
+
+          cat > /usr/share/nushki/welcome.sh <<'WELCOME'
+          #!/bin/sh
+          clear
+          printf '\\n'
+          printf '  NUSHKI MICRO OS\\n'
+          printf '  Created by Toheed Mengal\\n'
+          printf '  Small • Simple • Lightweight\\n\\n'
+          printf '  Right-click desktop for applications.\\n\\n'
+          WELCOME
+          chmod 755 /usr/share/nushki/welcome.sh
+
+          cat > /usr/share/applications/nushki-about.desktop <<'APP'
+          [Desktop Entry]
+          Type=Application
+          Name=About Nushki Micro OS
+          Comment=Creator Toheed Mengal
+          Exec=xterm -e less /usr/share/nushki/ABOUT.txt
+          Icon=computer
+          Categories=System;
+          APP
+
+          cat > /usr/share/applications/nushki-files.desktop <<'APP'
+          [Desktop Entry]
+          Type=Application
+          Name=Files
+          Exec=pcmanfm
+          Icon=system-file-manager
+          Categories=System;
+          APP
+
+          cat > /usr/share/applications/nushki-terminal.desktop <<'APP'
+          [Desktop Entry]
+          Type=Application
+          Name=Terminal
+          Exec=xterm
+          Icon=utilities-terminal
+          Categories=System;
+          APP
+
+          cat > /usr/share/applications/nushki-browser.desktop <<'APP'
+          [Desktop Entry]
+          Type=Application
+          Name=Web Browser (light)
+          Comment=Lightweight text web browser
+          Exec=links
+          Icon=web-browser
+          Categories=Network;
+          APP
+
+          mkdir -p /etc/lightdm
+          cat > /etc/lightdm/lightdm.conf <<'LIGHTDM'
+          [Seat:*]
+          autologin-user=toheed
+          autologin-user-timeout=0
+          greeter-session=lightdm-gtk-greeter
+          LIGHTDM
+
+          rc-update add dbus default || true
+          rc-update add NetworkManager default || true
+          rc-update add lightdm default || true
+          rc-update add udev default || true
+
+          cat > /init <<'INIT'
+          #!/bin/sh
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+          mkdir -p /run
+          exec /sbin/init
+          INIT
+          chmod 755 /init
+
+          # Offline file-copy installer helper. It deliberately does not format
+          # disks or install a bootloader automatically, to avoid data loss.
+          cat > /usr/local/sbin/nushki-install <<'INSTALL'
+          #!/bin/sh
+          set -eu
+          if [ "$(id -u)" -ne 0 ]; then
+            echo "Please run: sudo nushki-install"
+            exit 1
+          fi
+          if ! mountpoint -q /mnt/target; then
+            echo "Mount an already-prepared Linux root partition at /mnt/target."
+            echo "This helper never formats a drive or erases partitions."
+            exit 1
+          fi
+          echo "Copying the live system to /mnt/target..."
+          mkdir -p /mnt/target
+          for d in bin etc home lib lib64 opt root sbin usr var; do
+            [ ! -e "/$d" ] || cp -a "/$d" /mnt/target/
+          done
+          mkdir -p /mnt/target/dev /mnt/target/proc /mnt/target/sys \
+            /mnt/target/run /mnt/target/boot
+          echo "System files copied."
+          echo "Next steps still needed: configure root UUID in fstab and install a bootloader."
+          echo "This helper is a safe copy prototype, not a complete disk installer."
+          INSTALL
+          chmod 755 /usr/local/sbin/nushki-install
+
+          cat > /usr/share/applications/nushki-installer.desktop <<'APP'
+          [Desktop Entry]
+          Type=Application
+          Name=Install Nushki (copy helper)
+          Comment=Offline system copy helper; no automatic disk formatting
+          Exec=xterm -e sudo nushki-install
+          Icon=system-software-install
+          Categories=System;
+          APP
+          ROOT
+          chmod +x work/setup-root.sh
+
+      - name: Build compact Alpine root filesystem
+        run: |
+          set -eux
+          docker run --rm \
+            -v "$PWD/work/rootfs:/rootfs" \
+            -v "$PWD/work/setup-root.sh:/setup-root.sh:ro" \
+            alpine:3.22 sh -euxc '
+              apk --root /rootfs --initdb \
+                --keys-dir /etc/apk/keys \
+                --repositories-file /etc/apk/repositories \
+                add alpine-base busybox openrc linux-lts linux-firmware \
+                eudev dbus elogind xorg-server xf86-video-vesa \
+                xf86-input-libinput mesa-dri-gallium \
+                openbox tint2 pcmanfm xterm xinit less \
+                lightdm lightdm-gtk-greeter \
+                networkmanager network-manager-applet \
+                links \
+                ntfs-3g dosfstools e2fsprogs util-linux \
+                sudo bash nano font-dejavu
+
+              cp /setup-root.sh /rootfs/tmp/setup-root.sh
+              chroot /rootfs /bin/sh /tmp/setup-root.sh
+              rm -f /rootfs/tmp/setup-root.sh
+
+              cd /rootfs
+              find . -xdev -print0 | cpio --null -o --format=newc 2>/dev/null \
+                | gzip -1 > /tmp/nushki-initramfs.cpio.gz
+              cp /tmp/nushki-initramfs.cpio.gz /rootfs/initramfs.cpio.gz
+            '
+
+      - name: Assemble BIOS bootable ISO
+        run: |
+          set -eux
+          mkdir -p iso/boot/isolinux
+          cp work/rootfs/boot/vmlinuz-lts iso/boot/vmlinuz
+          cp work/rootfs/initramfs.cpio.gz iso/boot/initramfs.cpio.gz
+          cp /usr/lib/ISOLINUX/isolinux.bin iso/boot/isolinux/
+          cp /usr/lib/syslinux/modules/bios/ldlinux.c32 iso/boot/isolinux/
+          cp /usr/lib/syslinux/modules/bios/libcom32.c32 iso/boot/isolinux/
+          cp /usr/lib/syslinux/modules/bios/libutil.c32 iso/boot/isolinux/
+          cp /usr/lib/syslinux/modules/bios/menu.c32 iso/boot/isolinux/
+
+          cat > iso/boot/isolinux/isolinux.cfg <<'CFG'
+          DEFAULT nushki
+          PROMPT 0
+          TIMEOUT 60
+          UI menu.c32
+          MENU TITLE NUSHKI MICRO OS  |  BY TOHEED MENGAL
+
+          LABEL nushki
+            MENU LABEL Start Nushki Micro OS - Toheed Mengal
+            KERNEL /boot/vmlinuz
+            INITRD /boot/initramfs.cpio.gz
+            APPEND quiet loglevel=3
+
+          LABEL safe
+            MENU LABEL Safe graphics mode
+            KERNEL /boot/vmlinuz
+            INITRD /boot/initramfs.cpio.gz
+            APPEND nomodeset quiet loglevel=3
+          CFG
+
+          xorriso -as mkisofs \
+            -o out/Nushki-Micro-OS-Toheed-Mengal.iso \
+            -V NUSHKI_TOHEED \
+            -J -R \
+            -b boot/isolinux/isolinux.bin \
+            -c boot/isolinux/boot.cat \
+            -no-emul-boot -boot-load-size 4 -boot-info-table \
+            iso
+
+      - name: Check ISO and report size
+        run: |
+          test -s out/Nushki-Micro-OS-Toheed-Mengal.iso
+          ls -lh out/Nushki-Micro-OS-Toheed-Mengal.iso
+          du -h out/Nushki-Micro-OS-Toheed-Mengal.iso
+
+      - name: Upload Toheed Mengal Nushki Micro OS ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nushki-Micro-OS-Toheed-Mengal
+          path: out/Nushki-Micro-OS-Toheed-Mengal.iso
+          compression-level: 0
+          if-no-files-found: error
